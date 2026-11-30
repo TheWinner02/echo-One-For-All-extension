@@ -532,9 +532,8 @@ class DeezerApi(private val session: DeezerSession) {
 
     suspend fun lyrics(id: String): JsonObject {
         val request = Request.Builder()
-            .url("https://auth.deezer.com/login/arl?jo=p&rto=c&i=c")
+            .url("https://auth.deezer.com/login/anonymous?jo=p&rto=c&i=c")
             .post(RequestBody.EMPTY)
-            .headers(Headers.headersOf("Cookie", "arl=$arl; sid=$sid"))
             .build()
         val response = clientNP.newCall(request).await()
         val jsonObject = decodeJson(response.body.string())

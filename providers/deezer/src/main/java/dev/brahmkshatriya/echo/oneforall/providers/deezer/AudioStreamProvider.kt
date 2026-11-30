@@ -45,7 +45,8 @@ object AudioStreamProvider {
                     else remaining--
                 }
             }
-            val key = streamable.extras["key"] ?: ""
+            val key = streamable.extras["key"]?.takeIf { it.isNotEmpty() }
+                ?: throw IllegalArgumentException("Missing Blowfish key in streamable extras")
             BufferedInputStream(object : InputStream() {
                 private val buffer = acquire()
                 private var block = alignedStart / BLOCK_SIZE

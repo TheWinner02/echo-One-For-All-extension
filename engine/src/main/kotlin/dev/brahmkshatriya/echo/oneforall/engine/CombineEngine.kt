@@ -9,6 +9,7 @@ import dev.brahmkshatriya.echo.common.clients.HideClient
 import dev.brahmkshatriya.echo.common.clients.HomeFeedClient
 import dev.brahmkshatriya.echo.common.clients.LibraryFeedClient
 import dev.brahmkshatriya.echo.common.clients.LikeClient
+import dev.brahmkshatriya.echo.common.clients.LyricsClient
 import dev.brahmkshatriya.echo.common.clients.PlaylistClient
 import dev.brahmkshatriya.echo.common.clients.PlaylistEditClient
 import dev.brahmkshatriya.echo.common.clients.RadioClient
@@ -21,6 +22,8 @@ import dev.brahmkshatriya.echo.common.models.Album
 import dev.brahmkshatriya.echo.common.models.Artist
 import dev.brahmkshatriya.echo.common.models.EchoMediaItem
 import dev.brahmkshatriya.echo.common.models.Feed
+import dev.brahmkshatriya.echo.common.models.Feed.Companion.toFeed
+import dev.brahmkshatriya.echo.common.models.Lyrics
 import dev.brahmkshatriya.echo.common.models.Playlist
 import dev.brahmkshatriya.echo.common.models.Radio
 import dev.brahmkshatriya.echo.common.models.Shelf
@@ -47,7 +50,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
 
 open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSettingsProvider,
-    HomeFeedClient, SearchFeedClient, TrackClient,
+    HomeFeedClient, SearchFeedClient, TrackClient, LyricsClient,
     AlbumClient, ArtistClient, PlaylistClient, PlaylistEditClient,
     SaveClient, LikeClient, ShareClient, FollowClient, HideClient, RadioClient,
     LibraryFeedClient {
@@ -408,7 +411,77 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
             ?: throw Exception(text.get("combine.playback_unavailable", "Extension %1\$s is unavailable or does not support playback.", streamExtId ?: text.get("combine.metadata_title", "Metadata extension")))
     }
 
-    override suspend fun loadFeed(track: Track): Feed<Shelf>? = getMetadataExtension().clientOrNull<TrackClient>()?.loadFeed(track)
+    override suspend fun loadFeed(track: Track): Feed<Shelf>? {
+        val metaExt = runCatching { getMetadataExtension() }.getOrNull()
+        val metaFeed = metaExt?.let { ext ->
+            runCatching {
+                withTimeoutOrNull(6_000) {
+                    val feed = ext.clientOrNull<TrackClient>()?.loadFeed(track) ?: return@withTimeoutOrNull null
+                    val shelves = loadFirstPage(feed.getPagedData(null).pagedData)
+                    if (shelves.isNotEmpty()) shelves else null
+                }
+            }.getOrNull()
+        }
+        if (!metaFeed.isNullOrEmpty()) {
+            return metaFeed.toFeed()
+        }
+
+        val candidates = getStreamExtensions().filter { it.id != metaExt?.id }
+        for (ext in candidates) {
+            val matched = findTrackInStreamExtension(track, ext, isDownload = false) ?: continue
+            val shelves = runCatching {
+                withTimeoutOrNull(6_000) {
+                    val feed = ext.clientOrNull<TrackClient>()?.loadFeed(matched) ?: return@withTimeoutOrNull null
+                    loadFirstPage(feed.getPagedData(null).pagedData).takeIf { it.isNotEmpty() }
+                }
+            }.getOrNull()
+            if (!shelves.isNullOrEmpty()) {
+                return shelves.toFeed()
+            }
+        }
+        return null
+    }
+
+    // --- LyricsClient ---
+
+    override suspend fun loadLyrics(lyrics: Lyrics): Lyrics {
+        val extId = lyrics.extras["lyrics_ext_id"] ?: return lyrics
+        val ext = awaitExtensions().find { it.id == extId } ?: return lyrics
+        return runCatching { ext.clientOrNull<LyricsClient>()?.loadLyrics(lyrics) }.getOrNull() ?: lyrics
+    }
+
+    override suspend fun searchTrackLyrics(clientId: String, track: Track): Feed<Lyrics> = PagedData.Single {
+        val metaExt = runCatching { getMetadataExtension() }.getOrNull()
+        if (metaExt != null) {
+            val metaLyrics = fetchLyricsFromExtension(metaExt, clientId, track)
+            if (metaLyrics.isNotEmpty()) return@Single metaLyrics
+        }
+
+        val others = getStreamExtensions().filter { it.id != metaExt?.id }
+        for (ext in others) {
+            ext.clientOrNull<LyricsClient>() ?: continue
+            val matched = findTrackInStreamExtension(track, ext, isDownload = false) ?: continue
+            val found = fetchLyricsFromExtension(ext, clientId, matched)
+            if (found.isNotEmpty()) return@Single found
+        }
+        emptyList()
+    }.toFeed()
+
+    private suspend fun fetchLyricsFromExtension(
+        ext: MusicExtension,
+        clientId: String,
+        track: Track
+    ): List<Lyrics> {
+        val lyricsClient = ext.clientOrNull<LyricsClient>() ?: return emptyList()
+        return runCatching {
+            withTimeoutOrNull(6_000) {
+                val feed = lyricsClient.searchTrackLyrics(clientId, track)
+                loadFirstPage(feed.getPagedData(null).pagedData).map { item ->
+                    item.copy(extras = item.extras + ("lyrics_ext_id" to ext.id))
+                }
+            }
+        }.getOrNull().orEmpty()
+    }
 
     private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean): Track? { return try {
         val searchClient = streamExt.clientOrNull<SearchFeedClient>() ?: return null
