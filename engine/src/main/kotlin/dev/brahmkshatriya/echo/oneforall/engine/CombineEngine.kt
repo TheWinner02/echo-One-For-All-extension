@@ -64,7 +64,18 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         private const val KEY_HIDDEN_ITEMS = "combine_hidden_items"
         private const val PREFIX_HIDDEN_TITLE = "combine_hidden_title_"
         private const val PREFIX_HIDDEN_COVER = "combine_hidden_cover_"
+        private const val MATCH_CACHE_TTL_MS = 10 * 60_000L
+        private const val MATCH_CACHE_MAX_ENTRIES = 200
+        private val NO_ISRC_LOOKUP_PROVIDERS = setOf("youtube", "soundcloud", "qobuz", "spotify", "monochrome")
     }
+
+    private data class CachedMatch(val track: Track?, val storedAtMs: Long)
+    private val matchCache = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<String, CachedMatch>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedMatch>?): Boolean =
+                size > MATCH_CACHE_MAX_ENTRIES
+        }
+    )
 
     private var globalSettings: Settings? = null
     private val text = ExtensionStrings { globalSettings }
@@ -350,7 +361,7 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         val allStreamables = coroutineScope {
             val matching = kotlinx.coroutines.sync.Semaphore(streamExts.size.coerceAtLeast(6))
             val deferreds = streamExts.mapIndexed { index, ext ->
-                async { matching.withPermit { withTimeoutOrNull(12_000.milliseconds) {
+                async { matching.withPermit { withTimeoutOrNull(7_000.milliseconds) {
                     val streamables = if (remembered?.provider == ext.id) {
                         // Resolve the exact stored recording. Never silently substitute a fuzzy match.
                         try {
@@ -457,14 +468,17 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
             if (metaLyrics.isNotEmpty()) return@Single metaLyrics
         }
 
-        val others = getStreamExtensions().filter { it.id != metaExt?.id }
-        for (ext in others) {
-            ext.clientOrNull<LyricsClient>() ?: continue
-            val matched = findTrackInStreamExtension(track, ext, isDownload = false) ?: continue
-            val found = fetchLyricsFromExtension(ext, clientId, matched)
-            if (found.isNotEmpty()) return@Single found
+        val others = getStreamExtensions().filter { it.id != metaExt?.id && it.clientOrNull<LyricsClient>() != null }
+        if (others.isEmpty()) return@Single emptyList()
+        val results = coroutineScope {
+            others.map { ext ->
+                async {
+                    val matched = findTrackInStreamExtension(track, ext, isDownload = false) ?: return@async emptyList()
+                    fetchLyricsFromExtension(ext, clientId, matched)
+                }
+            }.awaitAll()
         }
-        emptyList()
+        results.firstOrNull { it.isNotEmpty() }.orEmpty()
     }.toFeed()
 
     private suspend fun fetchLyricsFromExtension(
@@ -483,7 +497,22 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         }.getOrNull().orEmpty()
     }
 
-    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean): Track? { return try {
+    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean): Track? {
+        val cacheKey = if (!isDownload && metaTrack.id.isNotBlank()) "${streamExt.id}:${metaTrack.id}" else null
+        if (cacheKey != null) {
+            val cached = matchCache[cacheKey]
+            if (cached != null && System.currentTimeMillis() - cached.storedAtMs <= MATCH_CACHE_TTL_MS) {
+                return cached.track
+            }
+        }
+        val resolved = resolveTrackInStreamExtension(metaTrack, streamExt, isDownload)
+        if (cacheKey != null) {
+            matchCache[cacheKey] = CachedMatch(resolved, System.currentTimeMillis())
+        }
+        return resolved
+    }
+
+    private suspend fun resolveTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean): Track? { return try {
         val searchClient = streamExt.clientOrNull<SearchFeedClient>() ?: return null
         val trackClient = streamExt.clientOrNull<TrackClient>() ?: return null
 
@@ -492,12 +521,12 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         val query = "${metaTrack.title} $artistName".trim()
         if (query.isEmpty() && isrc.isEmpty()) return null
 
-        val isYouTube = streamExt.id.contains("youtube", ignoreCase = true)
+        val supportsIsrcLookup = NO_ISRC_LOOKUP_PROVIDERS.none { streamExt.id.contains(it, ignoreCase = true) }
 
-        // 1. Direct ISRC lookup via TrackClient if supported (not for YouTube Music)
-        if (isrc.isNotEmpty() && !isYouTube) {
+        // 1. Direct ISRC lookup via TrackClient only on providers that support it
+        if (isrc.isNotEmpty() && supportsIsrcLookup) {
             val direct = try {
-                withTimeoutOrNull(5000) {
+                withTimeoutOrNull(4_000) {
                     trackClient.loadTrack(Track(id = "", title = metaTrack.title, isrc = isrc), isDownload)
                 }
             } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null }
@@ -514,7 +543,7 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
 
         suspend fun searchCandidates(searchQuery: String): List<Track> {
             val feed = try {
-                withTimeoutOrNull(8000) {
+                withTimeoutOrNull(4_500) {
                     searchClient.loadSearchFeed(searchQuery)
                 } ?: return emptyList()
             } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { return emptyList() }
@@ -547,7 +576,7 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         }
 
         var scoredCandidates = emptyList<Pair<Track, Double>>()
-        if (isrc.isNotEmpty() && !isYouTube) {
+        if (isrc.isNotEmpty() && supportsIsrcLookup) {
             val isrcCandidates = searchCandidates("isrc:$isrc").ifEmpty { searchCandidates(isrc) }
             scoredCandidates = isrcCandidates.mapNotNull { candidate ->
                 val score = scoreMatch(metaTrack, candidate)
@@ -566,7 +595,7 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         for ((candidate, _) in scoredCandidates) {
             if (candidate.id.isBlank()) continue
             val loaded = try {
-                withTimeoutOrNull(6000) {
+                withTimeoutOrNull(4_500) {
                     trackClient.loadTrack(candidate, isDownload)
                 }
             } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null }

@@ -59,9 +59,9 @@ class MonochromeApi(
     private val tracksHttpClient: OkHttpClient = baseHttpClient.newBuilder()
         .dns(fallbackDns)
         .protocols(listOf(Protocol.HTTP_1_1))
-        .connectTimeout(3000, TimeUnit.MILLISECONDS)
-        .readTimeout(6500, TimeUnit.MILLISECONDS)
-        .callTimeout(7000, TimeUnit.MILLISECONDS)
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(3500, TimeUnit.MILLISECONDS)
+        .callTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
 
     private fun resolveViaDoh(hostname: String): List<InetAddress>? {
@@ -250,6 +250,10 @@ class MonochromeApi(
         val custom = customInstanceProvider()?.trim()?.trimEnd('/')
             ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
         val base = custom ?: TRACKS_API_BASE
+        val cooldownKey = "tracks:$base"
+        if ((cooldownUntil[cooldownKey] ?: 0L) > clock()) {
+            throw IOException("Monochrome tracks API in cooldown ($base)")
+        }
         val urlBuilder = "$base$path".toHttpUrlOrNull()?.newBuilder()
             ?: throw IOException("Invalid URL: $base$path")
         params.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
@@ -268,6 +272,7 @@ class MonochromeApi(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            cooldownUntil[cooldownKey] = clock() + COOLDOWN_MS
             println("MonochromeApi: $base$path failed: ${t.message}")
             throw t
         }
