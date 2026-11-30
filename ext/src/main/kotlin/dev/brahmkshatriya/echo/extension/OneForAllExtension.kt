@@ -57,6 +57,9 @@ class OneForAllExtension : CombineEngine(), LoginClient.CustomInput, WebViewClie
     override fun setLoginUser(user: User?) { if (::registry.isInitialized) registry.activate(user?.id == ProviderRegistry.ACCOUNT_ID) }
     override suspend fun getCurrentUser() = registry.publicAccount()
     override suspend fun onSettingsChanged(settings: Settings, key: String?) {
+        if (key?.startsWith("lyrics_") == true) {
+            clearLyricsCache()
+        }
         registry.changed(key); syncProviders(); router.reset()
     }
     override suspend fun getSettingItems(): List<Setting> {
@@ -76,9 +79,12 @@ class OneForAllExtension : CombineEngine(), LoginClient.CustomInput, WebViewClie
                     }
                 } else item
             }
-        return listOf(SettingCategory("One For All", "oneforall.coordinator", coordinator +
-            SettingSwitch("Automatic source fallback", "oneforall.fallback", "Try the other matched services if a resolver fails. A saved recording choice stays exact.", true) +
-            SettingOnClick("Retry unavailable services", "oneforall.reset", "Clear the temporary service cooldown.") { router.reset() })) + registry.settings()
+        return listOf(
+            SettingCategory("One For All", "oneforall.coordinator", coordinator +
+                SettingSwitch("Automatic source fallback", "oneforall.fallback", "Try the other matched services if a resolver fails. A saved recording choice stays exact.", true) +
+                SettingOnClick("Retry unavailable services", "oneforall.reset", "Clear the temporary service cooldown.") { router.reset() }),
+            SettingCategory("Lyrics", "oneforall.lyrics", getLyricsSettingItems())
+        ) + registry.settings()
     }
     override suspend fun loadTrack(track: Track, isDownload: Boolean): Track {
         val loaded = withTimeout(40_000) { super.loadTrack(track, isDownload) }

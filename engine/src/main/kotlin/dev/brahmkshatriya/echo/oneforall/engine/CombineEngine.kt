@@ -33,9 +33,12 @@ import dev.brahmkshatriya.echo.common.providers.GlobalSettingsProvider
 import dev.brahmkshatriya.echo.common.providers.MusicExtensionsProvider
 import dev.brahmkshatriya.echo.common.settings.Setting
 import dev.brahmkshatriya.echo.common.settings.SettingList
+import dev.brahmkshatriya.echo.common.settings.SettingMultipleChoice
 import dev.brahmkshatriya.echo.common.settings.SettingOnClick
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
+import dev.brahmkshatriya.echo.common.settings.SettingTextInput
 import dev.brahmkshatriya.echo.common.settings.Settings
+import dev.brahmkshatriya.echo.oneforall.engine.lyrics.ExternalLyricsRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.ensureActive
@@ -61,11 +64,17 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         const val KEY_STREAM_EXT = "stream_extension"
         const val KEY_FIRST_AVAILABLE = "first_available"
         const val KEY_FILTER_HIDDEN = "filter_hidden_tracks"
+        const val KEY_LYRICS_SOURCE = "lyrics_source"
+        const val KEY_LYRICS_ENABLED = "lyrics_enabled_sources"
+        const val KEY_LYRICS_PREFER_SYNCED = "lyrics_prefer_synced"
+        const val KEY_LYRICS_SPICY_KEY = "lyrics_spicy_api_key"
+        const val KEY_LYRICS_MXM_TOKEN = "lyrics_mxm_user_token"
         private const val KEY_HIDDEN_ITEMS = "combine_hidden_items"
         private const val PREFIX_HIDDEN_TITLE = "combine_hidden_title_"
         private const val PREFIX_HIDDEN_COVER = "combine_hidden_cover_"
         private const val MATCH_CACHE_TTL_MS = 10 * 60_000L
         private const val MATCH_CACHE_MAX_ENTRIES = 200
+        private const val LYRICS_CACHE_MAX_ENTRIES = 100
         private val NO_ISRC_LOOKUP_PROVIDERS = setOf("youtube", "soundcloud", "qobuz", "spotify", "monochrome")
     }
 
@@ -76,6 +85,16 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
                 size > MATCH_CACHE_MAX_ENTRIES
         }
     )
+
+    private data class CachedLyrics(val items: List<Lyrics>, val storedAtMs: Long)
+    private val lyricsCache = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<String, CachedLyrics>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedLyrics>?): Boolean =
+                size > LYRICS_CACHE_MAX_ENTRIES
+        }
+    )
+
+    fun clearLyricsCache() = lyricsCache.clear()
 
     private var globalSettings: Settings? = null
     private val text = ExtensionStrings { globalSettings }
@@ -453,6 +472,63 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         return null
     }
 
+    /** Settings for the dedicated Lyrics section (exposed by OneForAllExtension). */
+    suspend fun getLyricsSettingItems(): List<Setting> {
+        val internalLyrics = awaitExtensions().filter { it.clientOrNull<LyricsClient>() != null }
+        val externalLyrics = ExternalLyricsRegistry.all
+
+        val sourceTitles = listOf("Auto (Metadata first)") +
+            externalLyrics.map { it.displayName } +
+            internalLyrics.map { it.name }
+        val sourceValues = listOf("auto") +
+            externalLyrics.map { it.id } +
+            internalLyrics.map { it.id.removePrefix("oneforall.") }
+
+        val fallbackTitles = externalLyrics.map { it.displayName } + internalLyrics.map { it.name }
+        val fallbackValues = externalLyrics.map { it.id } + internalLyrics.map { it.id.removePrefix("oneforall.") }
+        val defaultEnabledIds = setOf("lrclib", "bini", "musixmatch", "netease", "genius", "deezer", "youtube_music")
+        val defaultIndices = fallbackValues.mapIndexedNotNull { idx, id ->
+            if (id in defaultEnabledIds) idx else null
+        }.toSet()
+
+        return listOf(
+            SettingList(
+                text.get("combine.lyrics_source_title", "Preferred lyrics source"),
+                KEY_LYRICS_SOURCE,
+                text.get("combine.lyrics_source_summary", "Primary source queried for song lyrics before fallback."),
+                sourceTitles,
+                sourceValues,
+                0
+            ),
+            SettingMultipleChoice(
+                text.get("combine.lyrics_enabled_title", "Enabled fallback sources"),
+                KEY_LYRICS_ENABLED,
+                text.get("combine.lyrics_enabled_summary", "Sources queried in parallel when the preferred source has no lyrics."),
+                fallbackTitles,
+                fallbackValues,
+                defaultIndices
+            ),
+            SettingSwitch(
+                text.get("combine.lyrics_synced_title", "Prefer synced lyrics"),
+                KEY_LYRICS_PREFER_SYNCED,
+                text.get("combine.lyrics_synced_summary", "Prioritize time-synced lyrics over plain text across enabled sources."),
+                true
+            ),
+            SettingTextInput(
+                text.get("combine.lyrics_spicy_key_title", "Spicy Lyrics API Key"),
+                KEY_LYRICS_SPICY_KEY,
+                text.get("combine.lyrics_spicy_key_summary", "Optional key if required by api.spicylyrics.org."),
+                ""
+            ),
+            SettingTextInput(
+                text.get("combine.lyrics_mxm_token_title", "Musixmatch User Token"),
+                KEY_LYRICS_MXM_TOKEN,
+                text.get("combine.lyrics_mxm_token_summary", "Optional custom token (leave blank to use automatic anonymous token)."),
+                ""
+            )
+        )
+    }
+
     // --- LyricsClient ---
 
     override suspend fun loadLyrics(lyrics: Lyrics): Lyrics {
@@ -462,23 +538,96 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
     }
 
     override suspend fun searchTrackLyrics(clientId: String, track: Track): Feed<Lyrics> = PagedData.Single {
-        val metaExt = runCatching { getMetadataExtension() }.getOrNull()
-        if (metaExt != null) {
-            val metaLyrics = fetchLyricsFromExtension(metaExt, clientId, track)
-            if (metaLyrics.isNotEmpty()) return@Single metaLyrics
+        val cacheKey = "${track.id}|${track.title}|${track.artists.firstOrNull()?.name.orEmpty()}"
+        lyricsCache[cacheKey]?.takeIf { System.currentTimeMillis() - it.storedAtMs <= MATCH_CACHE_TTL_MS }?.let {
+            return@Single it.items
         }
 
-        val others = getStreamExtensions().filter { it.id != metaExt?.id && it.clientOrNull<LyricsClient>() != null }
-        if (others.isEmpty()) return@Single emptyList()
-        val results = coroutineScope {
-            others.map { ext ->
-                async {
-                    val matched = findTrackInStreamExtension(track, ext, isDownload = false) ?: return@async emptyList()
-                    fetchLyricsFromExtension(ext, clientId, matched)
-                }
-            }.awaitAll()
+        val preferred = getSettingString(KEY_LYRICS_SOURCE)?.takeIf { it.isNotBlank() } ?: "auto"
+        val preferSynced = getSettingBoolean(KEY_LYRICS_PREFER_SYNCED) ?: true
+        val allExts = awaitExtensions()
+        val metaExt = runCatching { getMetadataExtension() }.getOrNull()
+
+        suspend fun queryInternal(ext: MusicExtension, useDirectTrack: Boolean): List<Lyrics> {
+            val target = if (useDirectTrack) track else (findTrackInStreamExtension(track, ext, isDownload = false) ?: return emptyList())
+            return fetchLyricsFromExtension(ext, clientId, target)
         }
-        results.firstOrNull { it.isNotEmpty() }.orEmpty()
+
+        suspend fun queryExternal(sourceId: String): List<Lyrics> {
+            val src = ExternalLyricsRegistry.find(sourceId) ?: return emptyList()
+            return runCatching {
+                withTimeoutOrNull(4_500) { src.fetch(track, if (::settings.isInitialized) settings else null) }
+            }.getOrNull().orEmpty()
+        }
+
+        val internalLyricsExts = allExts.filter { it.clientOrNull<LyricsClient>() != null }
+        fun findInternalExt(id: String): MusicExtension? = internalLyricsExts.find {
+            it.id == id || it.id.removePrefix("oneforall.") == id
+        }
+
+        val triedIds = mutableSetOf<String>()
+        val collected = mutableListOf<Lyrics>()
+
+        // 1. Try preferred source first
+        if (preferred != "auto") {
+            triedIds += preferred
+            val extSource = ExternalLyricsRegistry.find(preferred)
+            if (extSource != null) {
+                collected += queryExternal(preferred)
+            } else {
+                findInternalExt(preferred)?.let { ext ->
+                    collected += queryInternal(ext, useDirectTrack = (ext.id == metaExt?.id))
+                }
+            }
+            if (collected.isNotEmpty() && (!preferSynced || collected.any { it.lyrics is Lyrics.Timed })) {
+                lyricsCache[cacheKey] = CachedLyrics(collected, System.currentTimeMillis())
+                return@Single collected
+            }
+        } else if (metaExt != null && metaExt.clientOrNull<LyricsClient>() != null) {
+            val shortMetaId = metaExt.id.removePrefix("oneforall.")
+            triedIds += shortMetaId
+            triedIds += metaExt.id
+            collected += queryInternal(metaExt, useDirectTrack = true)
+            if (collected.isNotEmpty() && (!preferSynced || collected.any { it.lyrics is Lyrics.Timed })) {
+                lyricsCache[cacheKey] = CachedLyrics(collected, System.currentTimeMillis())
+                return@Single collected
+            }
+        }
+
+        // 2. Fallback across enabled sources in parallel
+        val enabledSet = if (::settings.isInitialized) {
+            runCatching { settings.getStringSet(KEY_LYRICS_ENABLED) }.getOrNull()
+        } else null
+        val activeFallbackIds = enabledSet ?: setOf("lrclib", "bini", "musixmatch", "netease", "genius", "deezer", "youtube_music")
+
+        val fallbackTasks = activeFallbackIds.filter { it !in triedIds }
+        if (fallbackTasks.isNotEmpty()) {
+            val fallbackResults = coroutineScope {
+                fallbackTasks.map { srcId ->
+                    async {
+                        if (ExternalLyricsRegistry.find(srcId) != null) {
+                            queryExternal(srcId)
+                        } else {
+                            findInternalExt(srcId)?.let { ext ->
+                                queryInternal(ext, useDirectTrack = (ext.id == metaExt?.id))
+                            }.orEmpty()
+                        }
+                    }
+                }.awaitAll().flatten()
+            }
+            collected += fallbackResults
+        }
+
+        val finalResults = if (preferSynced) {
+            collected.sortedByDescending { it.lyrics is Lyrics.Timed }
+        } else {
+            collected
+        }.distinctBy { "${it.subtitle}:${it.title}" }
+
+        if (finalResults.isNotEmpty()) {
+            lyricsCache[cacheKey] = CachedLyrics(finalResults, System.currentTimeMillis())
+        }
+        finalResults
     }.toFeed()
 
     private suspend fun fetchLyricsFromExtension(
