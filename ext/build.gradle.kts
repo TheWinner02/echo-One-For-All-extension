@@ -15,6 +15,7 @@ dependencies {
     implementation(project(":provider-soundcloud"))
     implementation(project(":provider-qobuz"))
     implementation(project(":provider-tidal"))
+    implementation(project(":provider-monochrome"))
     testImplementation(libs.echo.common)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)

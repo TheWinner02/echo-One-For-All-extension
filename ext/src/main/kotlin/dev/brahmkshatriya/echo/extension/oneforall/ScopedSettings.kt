@@ -34,7 +34,8 @@ internal class EngineSettings(private val root: Settings) : Settings by root {
         "stream_extension_2" -> "soundcloud"
         "stream_extension_3" -> "qobuz"
         "stream_extension_4" -> "tidal"
-        "stream_extension_5" -> "none"
+        "stream_extension_5" -> "monochrome"
+        "stream_extension_6" -> "none"
         else -> null
     }
 }

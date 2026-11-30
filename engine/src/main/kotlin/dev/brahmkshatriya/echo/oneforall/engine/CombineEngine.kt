@@ -168,7 +168,7 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         )
 
         var lastKey = KEY_STREAM_EXT
-        for (i in 0 until 5) {
+        for (i in 0 until 6) {
             val value = getSettingString(lastKey)
             if (value != null && value != "none") {
                 val currentKey = "${KEY_STREAM_EXT}_${i + 1}"
@@ -257,7 +257,7 @@ open class CombineEngine : ExtensionClient, MusicExtensionsProvider, GlobalSetti
         val preferred = findExt(preferredId) ?: exts.firstOrNull()
         preferred?.let { result.add(it) }
 
-        for (i in 1..5) {
+        for (i in 1..6) {
             val id = getSettingString("${KEY_STREAM_EXT}_$i")
             findExt(id)?.let { result.add(it) }
         }

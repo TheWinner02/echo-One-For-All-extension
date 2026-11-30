@@ -12,6 +12,7 @@ import dev.brahmkshatriya.echo.oneforall.providers.youtube_music.YoutubeExtensio
 import dev.brahmkshatriya.echo.oneforall.providers.soundcloud.SoundCloudExtension
 import dev.brahmkshatriya.echo.oneforall.providers.qobuz.QobuzExtension
 import dev.brahmkshatriya.echo.oneforall.providers.tidal.TidalExtension
+import dev.brahmkshatriya.echo.oneforall.providers.monochrome.MonochromeExtension
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.serialization.json.Json
@@ -30,7 +31,8 @@ internal class ProviderRegistry(private val root: Settings, specs: List<Provider
             ProviderSpec("youtube_music", "YouTube Music", ::YoutubeExtension),
             ProviderSpec("soundcloud", "SoundCloud", ::SoundCloudExtension),
             ProviderSpec("qobuz", "Qobuz", ::QobuzExtension),
-            ProviderSpec("tidal", "Tidal", ::TidalExtension))
+            ProviderSpec("tidal", "Tidal", ::TidalExtension),
+            ProviderSpec("monochrome", "Monochrome", ::MonochromeExtension))
     }
     private val json = Json { ignoreUnknownKeys = true }
     private val loginMutex = Mutex()

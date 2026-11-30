@@ -25,7 +25,7 @@ class OneForAllExtension : CombineEngine(), LoginClient.CustomInput, WebViewClie
     override fun setSettings(settings: Settings) {
         root = settings
         val defaults = EngineSettings(settings)
-        listOf(KEY_METADATA_EXT, KEY_STREAM_EXT, "stream_extension_1", "stream_extension_2", "stream_extension_3", "stream_extension_4", "stream_extension_5")
+        listOf(KEY_METADATA_EXT, KEY_STREAM_EXT, "stream_extension_1", "stream_extension_2", "stream_extension_3", "stream_extension_4", "stream_extension_5", "stream_extension_6")
             .forEach { key -> if (settings.getString(key) == null) settings.putString(key, defaults.getString(key)) }
         registry = ProviderRegistry(settings).also { r ->
             r.global = global; r.web = web; r.messages = messages; r.network = network
